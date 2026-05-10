@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+
+cross_site_test/
+dedupe_probe/
+rotate_test/
+rotate_test_meta/
+soogif_test/
+grabbed_stickers/
+*
+
+!requirements.txt
+!sticker_app.py
+!sticker_search.py
+!.gitignore
