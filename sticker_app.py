@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sticker_search import DEFAULT_WEB_OUTPUT_DIR, HOT_SOURCE_LABELS, grab_hot_stickers
+from sticker_search import DEFAULT_WEB_OUTPUT_DIR, HOT_SOURCE_LABELS, HOT_UI_MAX_COUNT, grab_hot_stickers
 
 
 SOURCE_MODE_OPTIONS = [
@@ -91,7 +91,7 @@ class StickerWindow(QMainWindow):
         self.output_pick_button = QPushButton("选择目录")
         self.output_pick_button.clicked.connect(self._choose_output_dir)
         self.count_spin = QSpinBox()
-        self.count_spin.setRange(1, 100)
+        self.count_spin.setRange(1, HOT_UI_MAX_COUNT)
         self.count_spin.setValue(10)
         self.source_mode_combo = QComboBox()
         for value, label in SOURCE_MODE_OPTIONS:

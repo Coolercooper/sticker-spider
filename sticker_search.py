@@ -6,6 +6,7 @@ import hashlib
 import html
 import json
 import re
+import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -20,6 +21,8 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"}
 DEFAULT_WEB_OUTPUT_DIR = "grabbed_stickers"
 FABIAOQING_BASE_URL = "http://fabiaoqing.com/"
 SOOGIF_BASE_URL = "https://www.soogif.com/"
+MAX_HOT_FETCH_ROUNDS = 24
+HOT_UI_MAX_COUNT = 1000
 HOT_SOURCE_LABELS = {
 	"rotate": "跨站轮换热门池",
 	"fabiaoqing-hot": "发表情热门",
@@ -27,6 +30,14 @@ HOT_SOURCE_LABELS = {
 	"fabiaoqing-pool": "发表情翻页池",
 	"soogif-hot": "SOOGIF热榜",
 }
+FABIAOQING_CATEGORY_TYPES = (
+	("hot", "发表情分类-当下流行"),
+	("qunliao", "发表情分类-群聊"),
+	("doutu", "发表情分类-斗图模式"),
+	("duiren", "发表情分类-怼人"),
+	("emoji", "发表情分类-emoji"),
+	("liaomei", "发表情分类-情侣表情包"),
+)
 SOOGIF_HOT_KEYWORDS = (
 	"无语",
 	"鄙视",
@@ -40,6 +51,26 @@ SOOGIF_HOT_KEYWORDS = (
 	"挑衅",
 	"委屈",
 	"生气",
+	"吃瓜",
+	"问号",
+	"震惊",
+	"白眼",
+	"摸鱼",
+	"狗头",
+	"熊猫头",
+	"蘑菇头",
+	"赞",
+	"拒绝",
+	"拜托",
+	"尴尬",
+	"哭哭",
+	"傻眼",
+	"加油",
+	"期待",
+	"打工",
+	"社死",
+	"发疯",
+	"沉默",
 )
 TOKEN_SPLIT_PATTERN = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 SYNONYM_MAP = {
@@ -256,30 +287,57 @@ def process_segments_to_local(segments: Sequence[str], output_dir: Path, top_k: 
 def grab_hot_stickers(output_dir: Path, count: int, source_mode: str = "rotate") -> list[SegmentResult]:
 	hot_dir = output_dir / "热门"
 	hot_dir.mkdir(parents=True, exist_ok=True)
-	results: list[SegmentResult] = []
-	remaining = count
-	plan = build_hot_source_plan(source_mode=source_mode, existing_count=count_image_files(hot_dir))
-	for index, (source_name, items) in enumerate(plan, start=1):
-		if remaining <= 0:
+	results_by_source: dict[str, SegmentResult] = {}
+	source_order: list[str] = []
+	total_new = 0
+	stalled_rounds = 0
+	for attempt in range(MAX_HOT_FETCH_ROUNDS):
+		if total_new >= count:
 			break
-		if source_mode == "rotate":
-			remaining_slots = len(plan) - index + 1
-			target_new = max(1, (remaining + remaining_slots - 1) // remaining_slots)
-		else:
-			target_new = remaining
-		downloaded = download_stickers(items, hot_dir, max_new=target_new)
-		results.append(
-			SegmentResult(
-				index=index,
-				text="热门表情包",
-				provider_query="热门",
-				segment_dir=str(hot_dir),
-				source_name=source_name,
-				total_count=count_image_files(hot_dir),
-				stickers=downloaded,
-			)
+		plan = build_hot_source_plan(
+			source_mode=source_mode,
+			existing_count=count_image_files(hot_dir),
+			attempt=attempt,
+			allow_category_fallback=source_mode == "rotate" and attempt >= 3,
 		)
-		remaining = count - sum(len(result.stickers) for result in results)
+		if not plan:
+			break
+		round_added = 0
+		for source_name, items in plan:
+			remaining = count - total_new
+			if remaining <= 0:
+				break
+			if source_name not in results_by_source:
+				source_order.append(source_name)
+				results_by_source[source_name] = SegmentResult(
+					index=len(source_order),
+					text="热门表情包",
+					provider_query="热门",
+					segment_dir=str(hot_dir),
+					source_name=source_name,
+					total_count=count_image_files(hot_dir),
+					stickers=[],
+				)
+			if source_mode == "rotate":
+				remaining_slots = len(plan)
+				target_new = max(1, (remaining + remaining_slots - 1) // remaining_slots)
+			else:
+				target_new = remaining
+			downloaded = download_stickers(items, hot_dir, max_new=target_new)
+			if downloaded:
+				results_by_source[source_name].stickers.extend(downloaded)
+				round_added += len(downloaded)
+				total_new += len(downloaded)
+		current_total = count_image_files(hot_dir)
+		for source_name in source_order:
+			results_by_source[source_name].total_count = current_total
+		if round_added == 0:
+			stalled_rounds += 1
+			if stalled_rounds >= 3:
+				break
+		else:
+			stalled_rounds = 0
+	results = [results_by_source[source_name] for source_name in source_order]
 	if not results:
 		results.append(
 			SegmentResult(index=1, text="热门表情包", provider_query="热门", segment_dir=str(hot_dir), source_name=HOT_SOURCE_LABELS.get(source_mode, source_mode), total_count=count_image_files(hot_dir), stickers=[])
@@ -287,23 +345,41 @@ def grab_hot_stickers(output_dir: Path, count: int, source_mode: str = "rotate")
 	return results
 
 
-def build_hot_source_plan(source_mode: str, existing_count: int) -> list[tuple[str, list[dict[str, object]]]]:
+def build_hot_source_plan(source_mode: str, existing_count: int, attempt: int = 0, allow_category_fallback: bool = False) -> list[tuple[str, list[dict[str, object]]]]:
 	if source_mode == "fabiaoqing-hot":
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(fetch_hot_page(1)))]
+		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_hot_page, attempt + 1)))]
 	if source_mode == "fabiaoqing-random":
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(fetch_random_hot_page()))]
+		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_random_hot_page)))]
 	if source_mode == "fabiaoqing-pool":
-		start_page = existing_count % 20 + 1
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(fetch_hot_page_pool(start_page=start_page, page_count=3)))]
+		start_page = existing_count % 50 + attempt * 4 + 1
+		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_hot_page_pool, start_page=start_page, page_count=3)))]
 	if source_mode == "soogif-hot":
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(fetch_soogif_hot_pool(existing_count=existing_count, keyword_count=3)))]
-	start_page = existing_count % 20 + 1
-	return [
-		(HOT_SOURCE_LABELS["fabiaoqing-hot"], to_payload(fetch_hot_page(1))),
-		(HOT_SOURCE_LABELS["fabiaoqing-random"], to_payload(fetch_random_hot_page())),
-		(HOT_SOURCE_LABELS["soogif-hot"], to_payload(fetch_soogif_hot_pool(existing_count=existing_count, keyword_count=2))),
-		(HOT_SOURCE_LABELS["fabiaoqing-pool"], to_payload(fetch_hot_page_pool(start_page=start_page, page_count=3))),
+		return [
+			(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_soogif_hot_pool, existing_count=existing_count, keyword_count=4, keyword_offset=attempt * 4, top_k=60)))
+		]
+	start_page = existing_count % 50 + attempt * 4 + 2
+	plan = [
+		(HOT_SOURCE_LABELS["fabiaoqing-hot"], to_payload(safe_fetch_items(fetch_hot_page, attempt + 1))),
+		(HOT_SOURCE_LABELS["fabiaoqing-random"], to_payload(safe_fetch_items(fetch_random_hot_page))),
+		(HOT_SOURCE_LABELS["fabiaoqing-pool"], to_payload(safe_fetch_items(fetch_hot_page_pool, start_page=start_page, page_count=3))),
 	]
+	if allow_category_fallback:
+		for category_slug, category_label in select_fabiaoqing_category_types(existing_count=existing_count, attempt=attempt, category_count=2):
+			plan.append(
+				(
+					category_label,
+					to_payload(
+						safe_fetch_items(
+							fetch_fabiaoqing_category_items,
+							category_slug=category_slug,
+							page=((attempt - 3) % 8) + 1,
+							pack_limit=4,
+							images_per_pack=10,
+						)
+					),
+				)
+			)
+	return plan
 
 
 def to_payload(items: Sequence[RemoteStickerItem]) -> list[dict[str, object]]:
@@ -317,6 +393,23 @@ def to_payload(items: Sequence[RemoteStickerItem]) -> list[dict[str, object]]:
 		}
 		for item in items
 	]
+
+
+def safe_fetch_items(fetcher: object, *args: object, **kwargs: object) -> list[RemoteStickerItem]:
+	try:
+		return list(fetcher(*args, **kwargs))
+	except Exception:
+		return []
+
+
+def select_fabiaoqing_category_types(existing_count: int, attempt: int, category_count: int) -> list[tuple[str, str]]:
+	if category_count <= 0:
+		return []
+	start_index = (existing_count + max(0, attempt - 3) * 2) % len(FABIAOQING_CATEGORY_TYPES)
+	selected: list[tuple[str, str]] = []
+	for offset in range(category_count):
+		selected.append(FABIAOQING_CATEGORY_TYPES[(start_index + offset) % len(FABIAOQING_CATEGORY_TYPES)])
+	return selected
 
 
 def collect_text_input(text: str | None, text_file: str | None) -> str:
@@ -464,10 +557,40 @@ def fetch_hot_page_pool(start_page: int, page_count: int) -> list[RemoteStickerI
 	return items
 
 
-def fetch_soogif_hot_pool(existing_count: int, keyword_count: int = 3, top_k: int = 40) -> list[RemoteStickerItem]:
+def fetch_fabiaoqing_category_items(category_slug: str, page: int, pack_limit: int = 4, images_per_pack: int = 10) -> list[RemoteStickerItem]:
+	list_url = build_fabiaoqing_category_url(category_slug, page)
+	html_text = fetch_text(list_url)
+	packs = parse_fabiaoqing_pack_list_results(html_text, top_k=pack_limit)
 	items: list[RemoteStickerItem] = []
 	seen: set[str] = set()
-	for keyword in select_soogif_hot_keywords(existing_count=existing_count, keyword_count=keyword_count):
+	for pack_title, detail_url in packs:
+		for item in safe_fetch_items(fetch_fabiaoqing_pack_detail_items, detail_url=detail_url, pack_title=pack_title, limit=images_per_pack):
+			if item.image_url in seen:
+				continue
+			seen.add(item.image_url)
+			items.append(item)
+	return items
+
+
+def fetch_fabiaoqing_pack_detail_items(detail_url: str, pack_title: str, limit: int = 10) -> list[RemoteStickerItem]:
+	html_text = fetch_text(detail_url)
+	entries = parse_fabiaoqing_pack_detail_results(html_text, pack_title=pack_title, detail_url=detail_url, top_k=limit)
+	return [
+		RemoteStickerItem(
+			title=title,
+			detail_url=detail_url,
+			image_url=image_url,
+			tags=sorted(tokenize_text(title) | tokenize_text(pack_title) | {"分类", "表情包"}),
+			source_site="fabiaoqing-category",
+		)
+		for title, image_url in entries
+	]
+
+
+def fetch_soogif_hot_pool(existing_count: int, keyword_count: int = 3, keyword_offset: int = 0, top_k: int = 40) -> list[RemoteStickerItem]:
+	items: list[RemoteStickerItem] = []
+	seen: set[str] = set()
+	for keyword in select_soogif_hot_keywords(existing_count=existing_count, keyword_count=keyword_count, keyword_offset=keyword_offset):
 		for item in search_soogif(keyword, top_k=top_k):
 			if item.image_url in seen:
 				continue
@@ -476,10 +599,10 @@ def fetch_soogif_hot_pool(existing_count: int, keyword_count: int = 3, top_k: in
 	return items
 
 
-def select_soogif_hot_keywords(existing_count: int, keyword_count: int) -> list[str]:
+def select_soogif_hot_keywords(existing_count: int, keyword_count: int, keyword_offset: int = 0) -> list[str]:
 	if keyword_count <= 0:
 		return []
-	start_index = existing_count % len(SOOGIF_HOT_KEYWORDS)
+	start_index = (existing_count + keyword_offset) % len(SOOGIF_HOT_KEYWORDS)
 	selected: list[str] = []
 	for offset in range(keyword_count):
 		selected.append(SOOGIF_HOT_KEYWORDS[(start_index + offset) % len(SOOGIF_HOT_KEYWORDS)])
@@ -516,6 +639,13 @@ def build_hot_page_url(page: int) -> str:
 	return urllib.parse.urljoin(FABIAOQING_BASE_URL, f"biaoqing/lists/page/{page}.html")
 
 
+def build_fabiaoqing_category_url(category_slug: str, page: int) -> str:
+	base = f"bqb/lists/type/{category_slug}.html"
+	if page <= 1:
+		return urllib.parse.urljoin(FABIAOQING_BASE_URL, base)
+	return urllib.parse.urljoin(FABIAOQING_BASE_URL, f"bqb/lists/type/{category_slug}/page/{page}.html")
+
+
 def build_fabiaoqing_search_url(query_text: str) -> str:
 	keyword = urllib.parse.quote(query_text)
 	return f"{FABIAOQING_BASE_URL}search/bqb/keyword/{keyword}/type/bq.html"
@@ -538,7 +668,7 @@ def fetch_text(url: str, timeout: float = 15.0) -> str:
 		with urllib.request.urlopen(request, timeout=timeout) as response:
 			charset = response.headers.get_content_charset() or "utf-8"
 			return response.read().decode(charset, errors="ignore")
-	except urllib.error.URLError as exc:
+	except (urllib.error.URLError, ssl.SSLError) as exc:
 		curl_text = fetch_text_with_curl(url, timeout=timeout)
 		if curl_text:
 			return curl_text
@@ -549,6 +679,7 @@ def fetch_text_with_curl(url: str, timeout: float = 15.0) -> str:
 	command = [
 		"curl",
 		"-L",
+		"-k",
 		"--silent",
 		"--show-error",
 		"--max-time",
@@ -581,6 +712,47 @@ def parse_fabiaoqing_search_results(html_text: str, top_k: int) -> list[tuple[st
 			continue
 		seen.add(image_url)
 		results.append((title, detail_url, image_url))
+		if len(results) >= top_k:
+			break
+	return results
+
+
+def parse_fabiaoqing_pack_list_results(html_text: str, top_k: int) -> list[tuple[str, str]]:
+	pattern = re.compile(
+		r'<a href="(?P<href>/bqb/detail/id/\d+\.html)" class="bqba" title="(?P<title>[^"]+)"',
+		flags=re.IGNORECASE,
+	)
+	results: list[tuple[str, str]] = []
+	seen: set[str] = set()
+	for match in pattern.finditer(html_text):
+		detail_url = urllib.parse.urljoin(FABIAOQING_BASE_URL, html.unescape(match.group("href")))
+		if detail_url in seen:
+			continue
+		seen.add(detail_url)
+		title = clean_html_text(match.group("title"))
+		if not title:
+			continue
+		results.append((title, detail_url))
+		if len(results) >= top_k:
+			break
+	return results
+
+
+def parse_fabiaoqing_pack_detail_results(html_text: str, pack_title: str, detail_url: str, top_k: int) -> list[tuple[str, str]]:
+	pattern = re.compile(
+		r'<img[^>]+class="[^"]*bqbppdetail[^"]*"[^>]+data-original="(?P<image>https?://[^"]+)"[^>]+title="(?P<title>[^"]*)"',
+		flags=re.IGNORECASE,
+	)
+	results: list[tuple[str, str]] = []
+	seen: set[str] = set()
+	for index, match in enumerate(pattern.finditer(html_text), start=1):
+		image_url = html.unescape(match.group("image")).strip()
+		if not image_url or image_url in seen:
+			continue
+		seen.add(image_url)
+		raw_title = clean_html_text(match.group("title"))
+		title = raw_title or f"{pack_title}_{index}"
+		results.append((title, image_url))
 		if len(results) >= top_k:
 			break
 	return results
