@@ -37,6 +37,7 @@ SOURCE_MODE_OPTIONS = [
     ("fabiaoqing-random", "发表情随机"),
     ("fabiaoqing-pool", "发表情翻页池"),
     ("soogif-hot", "SOOGIF热榜"),
+    ("qudoutu-hot", "去斗图热门"),
 ]
 
 
