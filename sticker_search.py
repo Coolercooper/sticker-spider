@@ -22,15 +22,29 @@ DEFAULT_WEB_OUTPUT_DIR = "grabbed_stickers"
 FABIAOQING_BASE_URL = "http://fabiaoqing.com/"
 SOOGIF_BASE_URL = "https://www.soogif.com/"
 QUDOUTU_BASE_URL = "https://www.qudoutu.cn/"
+DIYDOUTU_BASE_URL = "https://www.diydoutu.com/"
 MAX_HOT_FETCH_ROUNDS = 24
 HOT_UI_MAX_COUNT = 1000
 HOT_SOURCE_LABELS = {
-	"rotate": "跨站轮换热门池",
-	"fabiaoqing-hot": "发表情热门",
-	"fabiaoqing-random": "发表情随机",
-	"fabiaoqing-pool": "发表情翻页池",
-	"soogif-hot": "SOOGIF热榜",
-	"qudoutu-hot": "去斗图热门",
+	"rotate": "混合模式",
+	"fabiaoqing": "发表情",
+	"soogif": "SOOGIF",
+	"qudoutu": "去斗图",
+	"diydoutu": "DIY斗图",
+}
+LEGACY_SOURCE_MODE_ALIASES = {
+	"fabiaoqing-hot": "fabiaoqing",
+	"fabiaoqing-random": "fabiaoqing",
+	"fabiaoqing-pool": "fabiaoqing",
+	"soogif-hot": "soogif",
+	"qudoutu-hot": "qudoutu",
+}
+SITE_STAGE_SEQUENCE = ("hot", "abstract", "funny", "series")
+SITE_STAGE_LABELS = {
+	"hot": "热门",
+	"abstract": "抽象",
+	"funny": "搞怪",
+	"series": "系列",
 }
 FABIAOQING_CATEGORY_TYPES = (
 	("hot", "发表情分类-当下流行"),
@@ -81,7 +95,26 @@ QUDOUTU_SECTION_PATHS = (
 	("miao", "去斗图-喵星人"),
 	("wang", "去斗图-汪星人"),
 	("xiongmaotou", "去斗图-熊猫头"),
+	("xilie", "去斗图-系列"),
 )
+SOOGIF_STAGE_SECTIONS = {
+	"hot": ("sort/147", "SOOGIF-热门"),
+	"abstract": ("sort/124", "SOOGIF-抽象"),
+	"funny": ("sort/154", "SOOGIF-搞怪"),
+	"series": ("sort/124", "SOOGIF-系列"),
+}
+QUDOUTU_STAGE_SECTIONS = {
+	"hot": ("hot", "去斗图-热门"),
+	"abstract": ("xiongmaotou", "去斗图-抽象"),
+	"funny": ("doutu", "去斗图-搞怪"),
+	"series": ("xilie", "去斗图-系列"),
+}
+DIYDOUTU_STAGE_TAGS = {
+	"hot": ("latest-bqb", "DIY斗图-热门"),
+	"abstract": ("熊猫头", "DIY斗图-抽象"),
+	"funny": ("搞笑", "DIY斗图-搞怪"),
+	"series": ("latest-bqb", "DIY斗图-系列"),
+}
 TOKEN_SPLIT_PATTERN = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 SYNONYM_MAP = {
 	"开心": {"高兴", "快乐", "笑", "哈哈", "乐"},
@@ -176,9 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
 	hot_parser.add_argument("--count", type=int, default=10, help="Number of hot stickers to download this run.")
 	hot_parser.add_argument(
 		"--source-mode",
-		choices=["rotate", "fabiaoqing-hot", "fabiaoqing-random", "fabiaoqing-pool", "soogif-hot", "qudoutu-hot"],
+		choices=["rotate", "fabiaoqing", "soogif", "qudoutu", "diydoutu", "fabiaoqing-hot", "fabiaoqing-random", "fabiaoqing-pool", "soogif-hot", "qudoutu-hot"],
 		default="rotate",
-		help="Hot source mode. rotate mixes internal and external hot channels.",
+		help="Hot source mode. rotate mixes websites in hot, abstract, funny, series order.",
 	)
 	hot_parser.add_argument("--output-dir", default=DEFAULT_WEB_OUTPUT_DIR, help="Directory to store hot sticker downloads.")
 
@@ -292,7 +325,7 @@ def run_download(args: argparse.Namespace) -> int:
 
 def run_grab_hot(args: argparse.Namespace) -> int:
 	output_dir = Path(args.output_dir).expanduser().resolve()
-	results = grab_hot_stickers(output_dir=output_dir, count=args.count, source_mode=args.source_mode)
+	results = grab_hot_stickers(output_dir=output_dir, count=args.count, source_mode=normalize_hot_source_mode(args.source_mode))
 	print(f"Downloaded stickers: {sum(len(result.stickers) for result in results)}")
 	print(f"Output directory: {output_dir}")
 	return 0
@@ -481,6 +514,7 @@ def process_segments_to_local(segments: Sequence[str], output_dir: Path, top_k: 
 
 
 def grab_hot_stickers(output_dir: Path, count: int, source_mode: str = "rotate") -> list[SegmentResult]:
+	source_mode = normalize_hot_source_mode(source_mode)
 	hot_dir = output_dir / "热门"
 	hot_dir.mkdir(parents=True, exist_ok=True)
 	results_by_source: dict[str, SegmentResult] = {}
@@ -494,7 +528,7 @@ def grab_hot_stickers(output_dir: Path, count: int, source_mode: str = "rotate")
 			source_mode=source_mode,
 			existing_count=count_image_files(hot_dir),
 			attempt=attempt,
-			allow_category_fallback=source_mode == "rotate" and attempt >= 3,
+			allow_category_fallback=source_mode in {"rotate", "fabiaoqing"} and attempt >= 3,
 		)
 		if not plan:
 			break
@@ -542,44 +576,87 @@ def grab_hot_stickers(output_dir: Path, count: int, source_mode: str = "rotate")
 
 
 def build_hot_source_plan(source_mode: str, existing_count: int, attempt: int = 0, allow_category_fallback: bool = False) -> list[tuple[str, list[dict[str, object]]]]:
-	if source_mode == "fabiaoqing-hot":
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_hot_page, attempt + 1)))]
-	if source_mode == "fabiaoqing-random":
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_random_hot_page)))]
-	if source_mode == "fabiaoqing-pool":
-		start_page = existing_count % 50 + attempt * 4 + 1
-		return [(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_hot_page_pool, start_page=start_page, page_count=3)))]
-	if source_mode == "soogif-hot":
-		return [
-			(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_soogif_hot_pool, existing_count=existing_count, keyword_count=4, keyword_offset=attempt * 4, top_k=60)))
-		]
-	if source_mode == "qudoutu-hot":
-		return [
-			(HOT_SOURCE_LABELS[source_mode], to_payload(safe_fetch_items(fetch_qudoutu_hot_pool, existing_count=existing_count, attempt=attempt, per_section_limit=24)))
-		]
-	start_page = existing_count % 50 + attempt * 4 + 2
-	plan = [
-		(HOT_SOURCE_LABELS["fabiaoqing-hot"], to_payload(safe_fetch_items(fetch_hot_page, attempt + 1))),
-		(HOT_SOURCE_LABELS["fabiaoqing-random"], to_payload(safe_fetch_items(fetch_random_hot_page))),
-		(HOT_SOURCE_LABELS["fabiaoqing-pool"], to_payload(safe_fetch_items(fetch_hot_page_pool, start_page=start_page, page_count=3))),
-	]
-	if allow_category_fallback:
-		for category_slug, category_label in select_fabiaoqing_category_types(existing_count=existing_count, attempt=attempt, category_count=2):
-			plan.append(
-				(
-					category_label,
-					to_payload(
-						safe_fetch_items(
-							fetch_fabiaoqing_category_items,
-							category_slug=category_slug,
-							page=((attempt - 3) % 8) + 1,
-							pack_limit=4,
-							images_per_pack=10,
-						)
-					),
-				)
-			)
+	source_mode = normalize_hot_source_mode(source_mode)
+	stage = current_stage_for_attempt(attempt)
+	stage_attempt = attempt % 3
+	if source_mode == "rotate":
+		return build_mixed_site_stage_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt)
+	if source_mode == "fabiaoqing":
+		return build_fabiaoqing_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt, allow_category_fallback=allow_category_fallback)
+	if source_mode == "soogif":
+		return build_soogif_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt)
+	if source_mode == "qudoutu":
+		return build_qudoutu_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt)
+	if source_mode == "diydoutu":
+		return build_diydoutu_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt)
+	return []
+
+
+def normalize_hot_source_mode(source_mode: str) -> str:
+	return LEGACY_SOURCE_MODE_ALIASES.get(source_mode, source_mode)
+
+
+def current_stage_for_attempt(attempt: int) -> str:
+	stage_index = min(attempt // 3, len(SITE_STAGE_SEQUENCE) - 1)
+	return SITE_STAGE_SEQUENCE[stage_index]
+
+
+def build_mixed_site_stage_plan(existing_count: int, stage: str, stage_attempt: int) -> list[tuple[str, list[dict[str, object]]]]:
+	plan: list[tuple[str, list[dict[str, object]]]] = []
+	plan.extend(build_fabiaoqing_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt, allow_category_fallback=stage == "series"))
+	plan.extend(build_soogif_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt))
+	plan.extend(build_qudoutu_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt))
+	plan.extend(build_diydoutu_site_plan(existing_count=existing_count, stage=stage, stage_attempt=stage_attempt))
 	return plan
+
+
+def build_fabiaoqing_site_plan(existing_count: int, stage: str, stage_attempt: int, allow_category_fallback: bool) -> list[tuple[str, list[dict[str, object]]]]:
+	stage_label = SITE_STAGE_LABELS[stage]
+	if stage == "hot":
+		return [(f"发表情-{stage_label}", to_payload(safe_fetch_items(fetch_hot_page, stage_attempt + 1)))]
+	if stage == "abstract":
+		return [(f"发表情-{stage_label}", to_payload(safe_fetch_items(fetch_random_hot_page)))]
+	if stage == "funny":
+		start_page = existing_count % 50 + stage_attempt * 4 + 1
+		return [(f"发表情-{stage_label}", to_payload(safe_fetch_items(fetch_hot_page_pool, start_page=start_page, page_count=3)))]
+	if allow_category_fallback:
+		category_slug, _category_label = select_fabiaoqing_category_types(existing_count=existing_count, attempt=stage_attempt, category_count=1)[0]
+		return [
+			(
+				f"发表情-{stage_label}",
+				to_payload(
+					safe_fetch_items(
+						fetch_fabiaoqing_category_items,
+						category_slug=category_slug,
+						page=stage_attempt + 1,
+						pack_limit=5,
+						images_per_pack=10,
+					)
+				),
+			),
+		]
+	return []
+
+
+def build_soogif_site_plan(existing_count: int, stage: str, stage_attempt: int) -> list[tuple[str, list[dict[str, object]]]]:
+	section_path, label = SOOGIF_STAGE_SECTIONS[stage]
+	return [
+		(label, to_payload(safe_fetch_items(fetch_soogif_section_items, section_path=section_path, existing_count=existing_count, stage_attempt=stage_attempt, top_k=30)))
+	]
+
+
+def build_qudoutu_site_plan(existing_count: int, stage: str, stage_attempt: int) -> list[tuple[str, list[dict[str, object]]]]:
+	section_path, label = QUDOUTU_STAGE_SECTIONS[stage]
+	return [
+		(label, to_payload(safe_fetch_items(fetch_qudoutu_section_items, section_path=section_path, top_k=24 + stage_attempt * 6)))
+	]
+
+
+def build_diydoutu_site_plan(existing_count: int, stage: str, stage_attempt: int) -> list[tuple[str, list[dict[str, object]]]]:
+	tag_or_mode, label = DIYDOUTU_STAGE_TAGS[stage]
+	return [
+		(label, to_payload(safe_fetch_items(fetch_diydoutu_stage_items, stage_key=tag_or_mode, stage=stage, existing_count=existing_count, stage_attempt=stage_attempt, pack_limit=4, images_per_pack=10)))
+	]
 
 
 def to_payload(items: Sequence[RemoteStickerItem]) -> list[dict[str, object]]:
@@ -799,6 +876,28 @@ def fetch_soogif_hot_pool(existing_count: int, keyword_count: int = 3, keyword_o
 	return items
 
 
+def fetch_soogif_section_items(section_path: str, existing_count: int, stage_attempt: int, top_k: int = 30) -> list[RemoteStickerItem]:
+	url = urllib.parse.urljoin(SOOGIF_BASE_URL, section_path)
+	html_text = fetch_text(url)
+	keywords = parse_soogif_section_keywords(html_text, top_k=max(6, top_k // 3))
+	if not keywords:
+		return []
+	start_index = (existing_count + stage_attempt * 2) % len(keywords)
+	selected_keywords: list[str] = []
+	for offset in range(min(4, len(keywords))):
+		selected_keywords.append(keywords[(start_index + offset) % len(keywords)])
+	items: list[RemoteStickerItem] = []
+	seen: set[str] = set()
+	per_keyword_top_k = max(6, top_k // max(1, len(selected_keywords)))
+	for keyword in selected_keywords:
+		for item in search_soogif(keyword, top_k=per_keyword_top_k):
+			if item.image_url in seen:
+				continue
+			seen.add(item.image_url)
+			items.append(item)
+	return items
+
+
 def fetch_qudoutu_hot_pool(existing_count: int, attempt: int = 0, per_section_limit: int = 24) -> list[RemoteStickerItem]:
 	items: list[RemoteStickerItem] = []
 	seen: set[str] = set()
@@ -809,6 +908,58 @@ def fetch_qudoutu_hot_pool(existing_count: int, attempt: int = 0, per_section_li
 			seen.add(item.image_url)
 			items.append(item)
 	return items
+
+
+def fetch_diydoutu_stage_items(stage_key: str, stage: str, existing_count: int, stage_attempt: int, pack_limit: int = 4, images_per_pack: int = 10) -> list[RemoteStickerItem]:
+	if stage_key == "latest-bqb":
+		return fetch_diydoutu_pack_items(page=max(1, stage_attempt + 1), pack_limit=pack_limit, images_per_pack=images_per_pack)
+	return fetch_diydoutu_tag_items(tag=stage_key, top_k=max(18, pack_limit * images_per_pack))
+
+
+def fetch_diydoutu_pack_items(page: int, pack_limit: int = 4, images_per_pack: int = 10) -> list[RemoteStickerItem]:
+	url = build_diydoutu_pack_list_url(page)
+	html_text = fetch_text(url)
+	packs = parse_diydoutu_pack_list_results(html_text, top_k=pack_limit)
+	items: list[RemoteStickerItem] = []
+	seen: set[str] = set()
+	for pack_title, detail_url in packs:
+		for item in safe_fetch_items(fetch_diydoutu_pack_detail_items, detail_url=detail_url, pack_title=pack_title, limit=images_per_pack):
+			if item.image_url in seen:
+				continue
+			seen.add(item.image_url)
+			items.append(item)
+	return items
+
+
+def fetch_diydoutu_pack_detail_items(detail_url: str, pack_title: str, limit: int = 10) -> list[RemoteStickerItem]:
+	html_text = fetch_text(detail_url)
+	entries = parse_diydoutu_pack_detail_results(html_text, pack_title=pack_title, top_k=limit)
+	return [
+		RemoteStickerItem(
+			title=title,
+			detail_url=detail_url,
+			image_url=image_url,
+			tags=sorted(tokenize_text(title) | tokenize_text(pack_title) | {"表情包", "系列"}),
+			source_site="diydoutu-pack",
+		)
+		for title, image_url in entries
+	]
+
+
+def fetch_diydoutu_tag_items(tag: str, top_k: int) -> list[RemoteStickerItem]:
+	url = build_diydoutu_tag_url(tag)
+	html_text = fetch_text(url)
+	entries = parse_diydoutu_tag_results(html_text, top_k=top_k)
+	return [
+		RemoteStickerItem(
+			title=title,
+			detail_url=detail_url,
+			image_url=image_url,
+			tags=sorted(tokenize_text(title) | tokenize_text(tag) | {"表情包"}),
+			source_site="diydoutu-tag",
+		)
+		for title, detail_url, image_url in entries
+	]
 
 
 def select_qudoutu_sections(existing_count: int, attempt: int, section_count: int) -> list[tuple[str, str]]:
@@ -896,6 +1047,16 @@ def build_soogif_search_url(query_text: str) -> str:
 
 def build_qudoutu_section_url(section_path: str) -> str:
 	return urllib.parse.urljoin(QUDOUTU_BASE_URL, f"{section_path}/")
+
+
+def build_diydoutu_pack_list_url(page: int) -> str:
+	if page <= 1:
+		return urllib.parse.urljoin(DIYDOUTU_BASE_URL, "diy/bqb")
+	return urllib.parse.urljoin(DIYDOUTU_BASE_URL, f"diy/bqb?page={page}")
+
+
+def build_diydoutu_tag_url(tag: str) -> str:
+	return urllib.parse.urljoin(DIYDOUTU_BASE_URL, f"tag/{urllib.parse.quote(tag)}")
 
 
 def fetch_text(url: str, timeout: float = 15.0) -> str:
@@ -1022,6 +1183,26 @@ def parse_soogif_search_results(html_text: str, top_k: int) -> list[tuple[str, s
 	return results
 
 
+def parse_soogif_section_keywords(html_text: str, top_k: int) -> list[str]:
+	pattern = re.compile(
+		r'<a[^>]+class="column-item image"[^>]+href="/search/(?P<keyword>[^"]+)"[^>]*title="(?P<title>[^"]*)"',
+		flags=re.IGNORECASE,
+	)
+	results: list[str] = []
+	seen: set[str] = set()
+	for match in pattern.finditer(html_text):
+		keyword = clean_html_text(urllib.parse.unquote(html.unescape(match.group("keyword"))))
+		title = clean_html_text(match.group("title"))
+		value = title or keyword
+		if not value or value in seen:
+			continue
+		seen.add(value)
+		results.append(value)
+		if len(results) >= top_k:
+			break
+	return results
+
+
 def parse_qudoutu_section_results(html_text: str, top_k: int) -> list[tuple[str, str, str]]:
 	pattern = re.compile(
 		r'<a href="(?P<href>/\d+\.html)" class="Link"><img alt="(?P<title>[^"]*)" title="(?P<title2>[^"]*)" src="(?P<image>(?:https?://[^" ]+|/static/[^" ]+))"',
@@ -1035,6 +1216,68 @@ def parse_qudoutu_section_results(html_text: str, top_k: int) -> list[tuple[str,
 		if image_url in seen:
 			continue
 		title = clean_html_text(match.group("title2") or match.group("title"))
+		if not title:
+			continue
+		seen.add(image_url)
+		results.append((title, detail_url, image_url))
+		if len(results) >= top_k:
+			break
+	return results
+
+
+def parse_diydoutu_pack_list_results(html_text: str, top_k: int) -> list[tuple[str, str]]:
+	pattern = re.compile(
+		r'<a href=(?P<href>/diy/bqb/\d+) title="(?P<title>[^"]+)"',
+		flags=re.IGNORECASE,
+	)
+	results: list[tuple[str, str]] = []
+	seen: set[str] = set()
+	for match in pattern.finditer(html_text):
+		detail_url = urllib.parse.urljoin(DIYDOUTU_BASE_URL, html.unescape(match.group("href")))
+		if detail_url in seen:
+			continue
+		seen.add(detail_url)
+		title = clean_html_text(match.group("title"))
+		if not title:
+			continue
+		results.append((title, detail_url))
+		if len(results) >= top_k:
+			break
+	return results
+
+
+def parse_diydoutu_pack_detail_results(html_text: str, pack_title: str, top_k: int) -> list[tuple[str, str]]:
+	pattern = re.compile(
+		r'<img[^>]+data-src="(?P<image>https?://www\.diydoutu\.com/[^\"]+)"[^>]+alt="(?P<title>[^"]*)"',
+		flags=re.IGNORECASE,
+	)
+	results: list[tuple[str, str]] = []
+	seen: set[str] = set()
+	for index, match in enumerate(pattern.finditer(html_text), start=1):
+		image_url = html.unescape(match.group("image")).strip()
+		if not image_url or image_url in seen:
+			continue
+		seen.add(image_url)
+		title = clean_html_text(match.group("title")) or f"{pack_title}_{index}"
+		results.append((title, image_url))
+		if len(results) >= top_k:
+			break
+	return results
+
+
+def parse_diydoutu_tag_results(html_text: str, top_k: int) -> list[tuple[str, str, str]]:
+	pattern = re.compile(
+		r'<a href=(?P<href>/diy/biaoqing/\d+)[^>]*title="(?P<title>[^"]+)"[^>]*>\s*<img[^>]+data-src="(?P<image>https?://www\.diydoutu\.com/[^\"]+)"',
+		flags=re.IGNORECASE | re.DOTALL,
+	)
+	results: list[tuple[str, str, str]] = []
+	seen: set[str] = set()
+	for match in pattern.finditer(html_text):
+		detail_url = urllib.parse.urljoin(DIYDOUTU_BASE_URL, html.unescape(match.group("href")))
+		image_url = html.unescape(match.group("image")).strip()
+		if not image_url or image_url in seen:
+			continue
+		title = clean_html_text(match.group("title"))
 		if not title:
 			continue
 		seen.add(image_url)

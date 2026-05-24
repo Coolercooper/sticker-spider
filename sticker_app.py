@@ -32,12 +32,11 @@ from sticker_search import DEFAULT_WEB_OUTPUT_DIR, HOT_SOURCE_LABELS, HOT_UI_MAX
 
 
 SOURCE_MODE_OPTIONS = [
-    ("rotate", "跨站轮换热门池"),
-    ("fabiaoqing-hot", "发表情热门"),
-    ("fabiaoqing-random", "发表情随机"),
-    ("fabiaoqing-pool", "发表情翻页池"),
-    ("soogif-hot", "SOOGIF热榜"),
-    ("qudoutu-hot", "去斗图热门"),
+    ("rotate", "混合模式"),
+    ("fabiaoqing", "发表情"),
+    ("soogif", "SOOGIF"),
+    ("qudoutu", "去斗图"),
+    ("diydoutu", "DIY斗图"),
 ]
 
 
@@ -82,7 +81,7 @@ class StickerWindow(QMainWindow):
         header.setStyleSheet("font-size: 24px; font-weight: 700;")
         layout.addWidget(header)
 
-        subtitle = QLabel("每次按你设置的数量抓热门表情包，只下载本地还没有的表情。")
+        subtitle = QLabel("每次按你设置的数量抓图，只下载本地还没有的表情，并按 热门 -> 抽象 -> 搞怪 -> 系列 的顺序补量。")
         subtitle.setStyleSheet("color: #555;")
         layout.addWidget(subtitle)
 
